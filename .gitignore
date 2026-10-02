@@ -1,7 +1,19 @@
-venv
-
-/venv
+# environment / secrets
+venv/
 .env
 
-
+# python
 __pycache__/
+*.pyc
+
+# IDE
+.idea/
+
+# local test scripts and fixtures
+test_*.py
+test-*.py
+test_codebase/
+
+# superseded scripts / sample input
+main.py
+package.json

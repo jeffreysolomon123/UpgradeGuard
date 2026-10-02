@@ -1,0 +1,8 @@
+groq==1.7.0
+langgraph==1.2.11
+python-dotenv==1.2.3
+requests==2.34.2
+rich==15.0.0
+tree-sitter==0.26.0
+tree-sitter-javascript==0.25.0
+typer==0.27.2

@@ -1,7 +1,7 @@
 import re
 import requests
 from groq import Groq
-from config import GROQ_API_KEY, GROQ_MODEL, GROQ_MAX_TOKENS, GITHUB_HEADERS
+from config import GROQ_API_KEY, GROQ_MODEL, GROQ_MAX_TOKENS, GROQ_TEMPERATURE, GROQ_REASONING_EFFORT, GITHUB_HEADERS, DEBUG
 import json
 
 _groq_client = Groq(api_key=GROQ_API_KEY)
@@ -66,10 +66,41 @@ def fetch_release_notes(owner: str, repo: str, version: str, package_name: str =
 
     return None
 
+
+MAX_MAJOR_RELEASES = 3  # bound GitHub calls for very large jumps (e.g. 2.x → 9.x)
+
+
+def major_release_versions(current_version: str, target_version: str) -> list[str]:
+    """
+    For a major bump, the 'X.0.0' versions the upgrade crosses — e.g.
+    8.15.1 → 9.10.3 gives ['9.0.0']. These are where projects actually
+    document breaking changes; the target version's own notes are often
+    just a patch release's bug fixes.
+
+    Known limitation: assumes the project publishes notes under the
+    plain X.0.0 tag. Jumps crossing more than MAX_MAJOR_RELEASES majors
+    only check the first few, and a warning is printed.
+    """
+    try:
+        current_major = int(current_version.split(".")[0])
+        target_major = int(target_version.split(".")[0])
+    except (ValueError, AttributeError):
+        return []
+
+    versions = [f"{m}.0.0" for m in range(current_major + 1, target_major + 1)]
+    if len(versions) > MAX_MAJOR_RELEASES:
+        print(f"  [warn] {current_version} → {target_version} crosses {len(versions)} majors; "
+              f"only checking release notes for {versions[:MAX_MAJOR_RELEASES]}")
+    return versions[:MAX_MAJOR_RELEASES]
+
+
 def parse_structured_breaking_changes(release_notes: str) -> list[str] | None:
     """
-    Attempt to extract a 'Breaking Changes' section from clean,
-    structured release notes (Keep a Changelog style).
+    Attempt to extract breaking changes from structured release notes.
+    Recognizes two conventions:
+      - a 'Breaking Changes' section (Keep a Changelog style)
+      - inline bullets marked 'BREAKING' / 'BREAKING CHANGE:' (conventional-
+        commit style, e.g. mongoose's '* BREAKING CHANGE: drop support for ...')
 
     Returns a list of breaking-change bullet lines if found,
     or None if the notes don't follow a recognizable structure
@@ -78,6 +109,8 @@ def parse_structured_breaking_changes(release_notes: str) -> list[str] | None:
     if not release_notes:
         return None
 
+    bullets = []
+
     # Look for a markdown heading containing "breaking"
     # e.g. "### Breaking Changes", "## BREAKING CHANGE", "### 💥 Breaking"
     heading_pattern = re.compile(
@@ -85,41 +118,50 @@ def parse_structured_breaking_changes(release_notes: str) -> list[str] | None:
     )
 
     match = heading_pattern.search(release_notes)
-    if not match:
-        return None
+    if match:
+        # Grab everything from that heading until the next heading of the
+        # same or higher level, or end of text
+        start = match.end()
+        next_heading = re.search(r"^#{1,4}\s", release_notes[start:], re.MULTILINE)
+        section_text = release_notes[start: start + next_heading.start()] if next_heading else release_notes[start:]
 
-    # Grab everything from that heading until the next heading of the
-    # same or higher level, or end of text
-    start = match.end()
-    next_heading = re.search(r"^#{1,4}\s", release_notes[start:], re.MULTILINE)
-    section_text = release_notes[start: start + next_heading.start()] if next_heading else release_notes[start:]
+        # Extract bullet points from that section
+        bullets.extend(re.findall(r"^\s*[-*]\s+(.+)$", section_text, re.MULTILINE))
 
-    # Extract bullet points from that section
-    bullets = re.findall(r"^\s*[-*]\s+(.+)$", section_text, re.MULTILINE)
+    # Inline markers — case-sensitive on purpose, so "fix breaking test" doesn't match
+    bullets.extend(re.findall(r"^\s*[-*]\s+(.*\bBREAKING\b.*)$", release_notes, re.MULTILINE))
 
-    if not bullets:
-        return None
-
-    return [b.strip() for b in bullets]
+    # Dedupe (a bullet can match both), preserving order
+    unique = list(dict.fromkeys(b.strip() for b in bullets))
+    return unique or None
 
 
-
-def is_structured_and_reliable(release_notes: str | None, parsed_breaking: list[str] | None) -> bool:
+def is_structured_and_reliable(
+    release_notes: str | None,
+    parsed_breaking: list[str] | None,
+    is_major_bump: bool = False,
+) -> bool:
     """
     Decide whether we can trust the structured parse, or whether this
     should fall back to diff-reading instead.
 
     Returns False (→ fallback) when:
     - there were no release notes at all
-    - we found a breaking-changes section (parsed_breaking is truthy) — trust it
+    - it's a major bump and the notes don't list any breaking changes —
+      a major release with no documented breaks is weak evidence, not
+      proof of safety
     - the notes look like GitHub's auto-generated 'What's Changed' format,
       which lists PRs but doesn't reliably document breaking changes
+    Returns True when we found and parsed actual breaking changes.
     """
     if release_notes is None:
         return False
 
     if parsed_breaking:
-        return True  # we found and parsed an actual breaking-changes section
+        return True  # we found and parsed actual breaking changes
+
+    if is_major_bump:
+        return False
 
     # Detect GitHub's auto-generated format — a strong signal that a
     # missing "breaking changes" section doesn't mean there were none,
@@ -232,13 +274,16 @@ If you found no likely breaking changes, return an empty list for likely_breakin
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
             max_tokens=GROQ_MAX_TOKENS,
+            temperature=GROQ_TEMPERATURE,
+            reasoning_effort=GROQ_REASONING_EFFORT,
         )
     except Exception as e:
-        print("\n--- DEBUG: prompt that failed ---")
-        print(prompt)
-        print("--- DEBUG: error ---")
-        print(e)
-        print("--- END DEBUG ---\n")
+        if DEBUG:
+            print("\n--- DEBUG: prompt that failed ---")
+            print(prompt)
+            print("--- DEBUG: error ---")
+            print(e)
+            print("--- END DEBUG ---\n")
         raise
 
     content = response.choices[0].message.content
