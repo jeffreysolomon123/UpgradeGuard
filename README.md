@@ -1,114 +1,81 @@
 # Dependency Upgrade Risk Assessor
 
-A multi-agent system that decides whether upgrading a dependency will actually break your code — not just that a newer version exists.
+A multi-agent system that evaluates whether upgrading an outdated dependency could break your codebase. Instead of simply reporting available updates, it analyzes release changes, identifies affected APIs, and matches them against actual code usage to produce evidence-backed risk assessments.
 
-```
-python cli.py scan https://github.com/your-username/your-repo
-```
+## Architecture
 
-## The problem
+<img width="1754" height="897" alt="image" src="https://github.com/user-attachments/assets/3971e532-1aef-486a-b817-e73c8f3da983" />
 
-`npm outdated` and tools like Dependabot tell you a package is outdated. They don't tell you whether upgrading it is safe. Changelogs are inconsistent — some are structured and genuinely document breaking changes, many are just GitHub's auto-generated "What's Changed" PR lists that can hide real breaking changes without ever saying so. Cross-referencing "does my code actually use the thing that changed" against that is tedious enough that most developers skip it — until an upgrade breaks production.
 
-This tool automates that judgment call end-to-end: point it at a GitHub repo, and it scans outdated dependencies, investigates what actually changed, checks whether your code calls the affected APIs, and gives you a ranked, evidence-backed verdict.
+## How It Works
 
-## How it works
+Built using **LangGraph**, the system follows a conditional workflow:
 
-Built as a LangGraph state graph with real branching and a bounded feedback loop — not a linear script. Different dependencies take different investigation paths depending on what's discovered, and an ambiguous verdict can trigger a second, targeted look before the system commits to an answer.
+1. **Scanner Agent** – Detects outdated npm dependencies and classifies version bumps.
+2. **Changelog Agent** – Extracts breaking changes from release notes and identifies unreliable changelogs.
+3. **Diff Fallback** – Analyzes GitHub commits and file changes when changelogs are insufficient.
+4. **Usage Analysis** – Uses Tree-sitter AST parsing to identify actual package usage in the codebase.
+5. **Risk Matching** – Correlates breaking changes with detected usage to determine upgrade risk.
+6. **Targeted Recheck** – Performs one additional investigation when a verdict is ambiguous.
+7. **Report** – Generates a ranked report with risk levels, evidence, and reasoning.
 
-```
-Scanner -> Changelog Agent --(trustworthy)----------------+
-              |                                            v
-         (needs fallback)                           Usage-Analysis
-              v                                            |
-         Diff Fallback ------------------------------------>v
-                                                     Risk-Matching
-                                                       |        ^
-                                               (needs-review)   |
-                                                       v        |
-                                               Targeted Recheck-+
-                                                       |
-                                             (safe/high-risk/retried out)
-                                                       v
-                                               Report (ranked table)
-```
+## Tech Stack
 
-**Scanner Agent** — checks npm for newer versions, classifies each bump by semver severity (major/minor/patch), and filters out what semver guarantees is safe (patch/minor), leaving only genuinely risky bumps queued for investigation.
+- **Python** – Core implementation
+- **LangGraph** – Multi-agent orchestration
+- **Tree-sitter** – AST-based code analysis
+- **GitHub REST API** – Release and commit data
+- **npm Registry API** – Dependency version information
 
-**Changelog Agent** — fetches release notes and tries to parse a real "Breaking Changes" section. For major version bumps, it checks the notes for every `X.0.0` release the upgrade crosses, not just the target version, and recognizes inline `BREAKING CHANGE:` bullets. Critically, it detects GitHub's auto-generated "What's Changed" PR-list format as untrustworthy — a missing breaking-changes section there doesn't mean there weren't any, it means the format wouldn't tell you either way.
-
-**Diff Fallback** (conditional branch) — when the changelog can't be trusted, pulls real commit messages and changed files between versions from GitHub's compare API, pre-filtered to drop noise (chores, docs, CI, lockfiles), and asks an LLM to summarize likely breaking changes with an explicit confidence level — skipping the LLM call entirely, at zero cost, when there's no real data to reason from.
-
-**Usage-Analysis Agent** — parses the target codebase with `tree-sitter`, finding every place the flagged package is actually imported and called. Handles named imports, default imports, direct calls, member-expression calls (`mongoose.connect()`), and constructor calls (`new mongoose.Schema()`) — recording exact file and line, not just "this file mentions the package."
-
-**Risk-Matching Agent** — cross-references breaking-change evidence against real usage. Rule-first: no usage found -> safe, free. No breaking changes found -> safe, free. Only when both exist does it spend an LLM call, and it's explicitly told to admit uncertainty rather than guess — e.g. "this depends on `.env` file contents not visible in the code" rather than a false-confidence verdict.
-
-**Targeted Recheck** (feedback loop) — when a verdict comes back genuinely ambiguous, the graph loops back for one more targeted look — e.g., checking whether a `.env`/`.env.example` file exists before re-judging a `dotenv` upgrade — rather than guessing on the first pass. Bounded to a single retry, and skipped entirely for packages with no relevant re-check defined, so it never burns a call for no new information.
-
-**Report** — aggregates every verdict into a ranked `rich` table (high-risk -> needs-review -> error -> safe), with the evidence and reasoning behind each one.
-
-## Tech stack
-
-- **Python** — core pipeline
-- **LangGraph** — state graph orchestration: conditional branching + a bounded feedback loop
-- **Groq API** (`openai/gpt-oss-120b` at low reasoning effort, `temperature=0`, token-capped) — the two genuinely fuzzy steps: commit-diff summarization and breaking-change-to-usage matching
-- **tree-sitter** — real AST parsing for usage analysis, not regex guessing
-- **npm registry API** + **GitHub REST API** — version, changelog, and commit data
-- **Typer + rich** — CLI and the ranked output table
-
-## Setup
+## Getting Started
 
 ```bash
-git clone <this-repo-url>
+git clone <repository-url>
 cd dep-upgrade-risk-assessor
+
 python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
+source venv/bin/activate  # Windows: venv\Scripts\activate
+
 pip install -r requirements.txt
 ```
 
 Create a `.env` file:
-```
-GROQ_API_KEY=your_key_here
-GITHUB_TOKEN=your_token_here
-```
 
-A `GITHUB_TOKEN` is effectively required — unauthenticated GitHub API calls are capped at 60/hour, which a single scan can exhaust.
+```env
+GROQ_API_KEY=your_groq_api_key
+GITHUB_TOKEN=your_github_token
+```
 
 ## Usage
 
+Scan a GitHub repository:
+
 ```bash
 python cli.py scan https://github.com/owner/repo
-# or a local path:
+```
+
+Or scan a local project:
+
+```bash
 python cli.py scan ./path/to/project
 ```
 
-Shows a progress spinner, then a ranked table of every outdated dependency worth reviewing, color-coded by risk, with the evidence behind each verdict.
+## Key Features
 
-## Known limitations
+- Detects and prioritizes potentially risky dependency upgrades.
+- Checks breaking changes across intermediate major releases.
+- Falls back to commit-level analysis when changelogs are unreliable.
+- Matches breaking changes against actual AST-detected code usage.
+- Uses rule-based checks before invoking LLMs to reduce unnecessary API calls.
+- Supports bounded feedback loops for ambiguous verdicts.
+- Produces ranked, evidence-backed risk reports.
 
-- Static usage analysis only catches direct `import`/`require`-style usage it can parse; `require()` with a dynamic/computed module name, and CommonJS `require()` generally, aren't yet detected — a package used that way will show no usage and may be under-flagged.
-- A dependency where no changelog *or* commit data could be retrieved at all is distinguishable from a confirmed-clean release in the underlying data, but this distinction isn't yet fully surfaced in every verdict — "no evidence either way" and "evidence says it's clean" can currently look similar in edge cases. Noted as a priority fix, not yet resolved.
-- LLM-based verdicts aren't fully deterministic between runs on genuinely ambiguous cases (mitigated with `temperature=0`, not eliminated).
-- Monorepo tag naming (`package@version` vs `vversion`) is handled heuristically and may not match every project's convention.
-- Package versions pinned to `"latest"` in `package.json` can't be diffed against a real tag — the tool falls back to an honest "no data" result rather than guessing.
+## Current Limitations
 
-## Project structure
-
-```
-agents/
-  scanner.py       # npm version checks + severity classification
-  changelog.py     # changelog parsing + diff-fallback LLM summarization
-  usage.py         # tree-sitter AST usage analysis
-  risk_matcher.py  # rule-first risk verdicts + LLM matching
-  repo_fetcher.py  # local path or GitHub URL -> scannable local folder
-state.py           # shared LangGraph state schema
-nodes.py           # LangGraph node wrappers + routing logic
-graph.py           # the StateGraph definition
-pipeline.py        # orchestration: scan -> filter -> run graph per dependency
-report.py          # ranked rich table output
-cli.py             # Typer CLI entrypoint
-config.py          # model, token cap, and API credentials
-```
+- Static analysis does not cover every dynamic or computed import pattern.
+- Some monorepo tag conventions may not be detected.
+- Missing release data can occasionally be difficult to distinguish from confirmed-safe upgrades.
+- Ambiguous LLM-based verdicts may vary between runs.
 
 ## License
 
