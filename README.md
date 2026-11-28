@@ -1,4 +1,4 @@
-# Dependency Upgrade Risk Assessor
+# UpgradeGuard
 
 A multi-agent system that evaluates whether upgrading an outdated dependency could break your codebase. Instead of simply reporting available updates, it analyzes release changes, identifies affected APIs, and matches them against actual code usage to produce evidence-backed risk assessments.
 
